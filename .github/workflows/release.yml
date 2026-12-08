@@ -759,7 +759,20 @@ jobs:
           assets=()
           case "$KIND" in
             npm-cli)
-              assets+=("build/simdeck-bin")
+              # The signed universal macOS binary keeps its old name, so existing
+              # download links still work. Linux and Windows binaries and a
+              # checksum file let apps fetch one host's binary without npm.
+              assets+=(
+                "build/simdeck-bin"
+                "build/simdeck-bin-linux-x64"
+                "build/simdeck-bin-win32-x64.exe"
+              )
+              (
+                cd build
+                shasum -a 256 simdeck-bin simdeck-bin-linux-x64 simdeck-bin-win32-x64.exe > SHA256SUMS
+                cat SHA256SUMS
+              )
+              assets+=("build/SHA256SUMS")
               ;;
             vsce)
               assets+=("build/vscode/simdeck-vscode.vsix")
