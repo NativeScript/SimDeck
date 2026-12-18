@@ -429,9 +429,18 @@ impl AndroidBridge {
 
     pub fn send_touch(&self, id: &str, x: f64, y: f64, phase: &str) -> Result<(), AppError> {
         let serial = self.serial_for_id(id)?;
-        let (width, height) = self.screen_size_for_serial(&serial)?;
-        let px = (x.clamp(0.0, 1.0) * (width - 1.0)).round().max(0.0) as u32;
-        let py = (y.clamp(0.0, 1.0) * (height - 1.0)).round().max(0.0) as u32;
+        let metrics = self.display_metrics_for_serial(&serial)?;
+        // The console's `event mouse` takes the emulator's natural (unrotated) coordinates, while x and y are on the
+        // screen as it is rotated now.
+        let (x, y, width, height) = android_touch_in_natural_orientation(
+            x.clamp(0.0, 1.0),
+            y.clamp(0.0, 1.0),
+            metrics.width,
+            metrics.height,
+            metrics.rotation_quarter_turns,
+        );
+        let px = (x * (width - 1.0)).round().max(0.0) as u32;
+        let py = (y * (height - 1.0)).round().max(0.0) as u32;
         let button_state = android_mouse_button_state_for_touch_phase(phase)?;
         self.run_console_command_for_serial(
             &serial,
@@ -1922,6 +1931,24 @@ fn console_port_from_serial(serial: &str) -> Option<u16> {
     serial.strip_prefix("emulator-")?.parse::<u16>().ok()
 }
 
+/// A 0 to 1 point on the rotated screen (`width` × `height`, as the display reports it now) as a 0 to 1 point and size
+/// in the emulator's natural orientation. Android's rotation turns the content counter-clockwise: at rotation 1 the
+/// screen's top-left is the natural screen's top-right.
+fn android_touch_in_natural_orientation(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    rotation: u16,
+) -> (f64, f64, f64, f64) {
+    match rotation % 4 {
+        1 => (1.0 - y, x, height, width),
+        2 => (1.0 - x, 1.0 - y, width, height),
+        3 => (y, 1.0 - x, height, width),
+        _ => (x, y, width, height),
+    }
+}
+
 fn android_mouse_button_state_for_touch_phase(phase: &str) -> Result<u8, AppError> {
     match phase.trim().to_ascii_lowercase().as_str() {
         "began" | "down" | "moved" => Ok(1),
@@ -2670,6 +2697,33 @@ mod tests {
 
         assert_eq!(value["type"], "CustomTile");
         assert_eq!(value["role"], "button");
+    }
+
+    #[test]
+    fn android_touch_maps_rotated_points_to_natural_orientation() {
+        // Upright: unchanged.
+        assert_eq!(
+            android_touch_in_natural_orientation(0.25, 0.75, 1080.0, 2400.0, 0),
+            (0.25, 0.75, 1080.0, 2400.0)
+        );
+        // Landscape (rotation 1, display 2400 x 1080): the rotated top-left is the natural top-right, and the
+        // natural size is upright again.
+        assert_eq!(
+            android_touch_in_natural_orientation(0.0, 0.0, 2400.0, 1080.0, 1),
+            (1.0, 0.0, 1080.0, 2400.0)
+        );
+        assert_eq!(
+            android_touch_in_natural_orientation(1.0, 1.0, 2400.0, 1080.0, 1),
+            (0.0, 1.0, 1080.0, 2400.0)
+        );
+        assert_eq!(
+            android_touch_in_natural_orientation(0.0, 0.0, 2400.0, 1080.0, 3),
+            (0.0, 1.0, 1080.0, 2400.0)
+        );
+        assert_eq!(
+            android_touch_in_natural_orientation(0.25, 0.75, 1080.0, 2400.0, 2),
+            (0.75, 0.25, 1080.0, 2400.0)
+        );
     }
 
     #[test]
