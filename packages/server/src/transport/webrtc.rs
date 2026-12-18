@@ -2474,6 +2474,11 @@ impl WebRtcMediaStream {
             realtime_stream,
             uses_frame_timestamps_for_realtime,
         );
+        if realtime_stream && !uses_frame_timestamps_for_realtime {
+            packetizer.skip_samples(
+                send_timing.realtime_rtp_skip_samples(Instant::now(), first_frame_duration),
+            );
+        }
 
         match write_frame_sample_with_timeout(
             &video_track,
@@ -2576,6 +2581,11 @@ impl WebRtcMediaStream {
                         realtime_stream,
                         uses_frame_timestamps_for_realtime,
                     );
+                    if realtime_stream && !uses_frame_timestamps_for_realtime {
+                        packetizer.skip_samples(
+                            send_timing.realtime_rtp_skip_samples(Instant::now(), duration),
+                        );
+                    }
                     let write_result = write_frame_sample_with_timeout(
                         &video_track,
                         &mut packetizer,
@@ -2631,6 +2641,11 @@ fn recovery_action_for_write_timeout(realtime_stream: bool) -> FrameRecoveryActi
     }
 }
 
+/// How far one frame advances the 90 kHz H.264 RTP clock.
+fn rtp_samples_for_duration(duration: Duration) -> u32 {
+    (duration.as_secs_f64() * 90_000.0).max(1.0) as u32
+}
+
 async fn write_frame_sample<P: Packetizer>(
     video_track: &TrackLocalStaticRTP,
     packetizer: &mut P,
@@ -2639,7 +2654,7 @@ async fn write_frame_sample<P: Packetizer>(
     realtime_stream: bool,
 ) -> anyhow::Result<()> {
     let data = h264_annex_b_sample(frame)?;
-    let samples = (duration.as_secs_f64() * 90_000.0).max(1.0) as u32;
+    let samples = rtp_samples_for_duration(duration);
     let packets = packetizer.packetize(&Bytes::from(data), samples)?;
     let packet_count = packets.len();
     let pacing = rtp_packet_pacing(duration, packet_count, realtime_stream);
@@ -2971,13 +2986,46 @@ fn append_length_prefixed_nalus(
 
 struct WebRtcSendTiming {
     last_timestamp_us: Option<u64>,
+    /// When the first realtime frame was sent, and how many 90 kHz samples the
+    /// RTP clock has advanced since then (see `realtime_rtp_skip_samples`).
+    realtime_clock_started_at: Option<Instant>,
+    realtime_rtp_samples: u64,
 }
 
 impl WebRtcSendTiming {
     fn new() -> Self {
         Self {
             last_timestamp_us: None,
+            realtime_clock_started_at: None,
+            realtime_rtp_samples: 0,
         }
+    }
+
+    /// Realtime frames get a fixed sample duration, so a source that only
+    /// sends frames when the screen changes (the Android emulator's gRPC
+    /// screenshot stream) would stamp the first frame after an idle second only
+    /// one sample duration after the last one. The browser's jitter buffer
+    /// then sees frames arrive far later than their RTP timestamps say and
+    /// grows to hundreds of milliseconds. This returns the samples to skip
+    /// before packetizing the frame sent at `now`, so the RTP clock never falls
+    /// behind the wall clock. It stays at most one sample duration ahead during
+    /// bursts, as before.
+    fn realtime_rtp_skip_samples(&mut self, now: Instant, duration: Duration) -> u32 {
+        let advance = rtp_samples_for_duration(duration);
+        let Some(started_at) = self.realtime_clock_started_at else {
+            self.realtime_clock_started_at = Some(now);
+            self.realtime_rtp_samples = u64::from(advance);
+            return 0;
+        };
+        let wall_samples =
+            (now.saturating_duration_since(started_at).as_secs_f64() * 90_000.0) as u64;
+        let skip = wall_samples.saturating_sub(self.realtime_rtp_samples);
+        let skip = u32::try_from(skip).unwrap_or(u32::MAX);
+        self.realtime_rtp_samples = self
+            .realtime_rtp_samples
+            .saturating_add(u64::from(skip))
+            .saturating_add(u64::from(advance));
+        skip
     }
 
     fn duration_for(
@@ -3068,6 +3116,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
+    use tokio::time::Instant;
     use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
     use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
     use webrtc::rtcp::sender_report::SenderReport;
@@ -3650,6 +3699,53 @@ mod tests {
             timing.duration_for(&second, true, false),
             super::realtime_sample_duration()
         );
+    }
+
+    #[test]
+    fn realtime_rtp_clock_skips_idle_time() {
+        let mut timing = WebRtcSendTiming::new();
+        let duration = Duration::from_micros(16_667);
+        let advance = super::rtp_samples_for_duration(duration);
+        let start = Instant::now();
+
+        // The first frame starts the clock.
+        assert_eq!(timing.realtime_rtp_skip_samples(start, duration), 0);
+        // A frame one duration later needs no skip.
+        assert_eq!(
+            timing.realtime_rtp_skip_samples(start + duration, duration),
+            0
+        );
+        // After an idle second, the RTP clock catches up with the wall clock.
+        let after_idle = start + Duration::from_secs(1);
+        let skip = timing.realtime_rtp_skip_samples(after_idle, duration);
+        assert_eq!(u64::from(skip), 90_000 - 2 * u64::from(advance));
+        // Back to steady frames: no further skips.
+        assert_eq!(
+            timing.realtime_rtp_skip_samples(after_idle + duration, duration),
+            0
+        );
+    }
+
+    #[test]
+    fn realtime_rtp_clock_stays_ahead_during_bursts() {
+        let mut timing = WebRtcSendTiming::new();
+        let duration = Duration::from_micros(16_667);
+        let start = Instant::now();
+
+        // Frames faster than the sample duration never skip, so the RTP clock
+        // runs ahead of the wall clock as it did before, until real time
+        // catches up.
+        for index in 0..10 {
+            assert_eq!(
+                timing.realtime_rtp_skip_samples(start + Duration::from_millis(index), duration),
+                0
+            );
+        }
+        assert_eq!(
+            timing.realtime_rtp_skip_samples(start + Duration::from_millis(100), duration),
+            0
+        );
+        assert!(timing.realtime_rtp_skip_samples(start + Duration::from_millis(400), duration) > 0);
     }
 
     #[test]
