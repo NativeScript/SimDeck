@@ -61,6 +61,16 @@ flags still win. `android.emulatorArgs` are prepended to Android boot request
 arguments, and `android.disableAudio` controls whether SimDeck adds
 `-no-audio` to managed Android emulator boots.
 
+## State folder
+
+SimDeck keeps its state in `~/.simdeck`: `config.json`, the service's
+metadata, log and credentials, inspector registrations, and the default device
+per project. Set `SIMDECK_HOME` to an absolute path to keep all of it
+somewhere else, for example when an app embeds SimDeck and runs its own copy
+next to yours. A service started with `SIMDECK_HOME` only sees commands run
+with the same `SIMDECK_HOME`. The macOS LaunchAgent and its logs in
+`~/Library` stay where they are.
+
 ## `describe`
 
 Alias: `snapshot`.

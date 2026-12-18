@@ -82,8 +82,22 @@ pub fn user_config_path() -> PathBuf {
     simdeck_user_state_dir().join("config.json")
 }
 
+/// Where SimDeck keeps its state: `config.json`, the service metadata, log
+/// and credentials, inspector registrations and per-project default devices.
+/// `SIMDECK_HOME` moves all of it, so an app that embeds SimDeck can keep a
+/// private copy apart from the user's own `~/.simdeck`.
 pub fn simdeck_user_state_dir() -> PathBuf {
-    crate::platform::user_home_dir()
+    state_dir_from(
+        std::env::var_os("SIMDECK_HOME"),
+        crate::platform::user_home_dir(),
+    )
+}
+
+fn state_dir_from(simdeck_home: Option<std::ffi::OsString>, user_home: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = simdeck_home.filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    user_home
         .map(|home| home.join(".simdeck"))
         .unwrap_or_else(|| std::env::temp_dir().join("simdeck"))
 }
@@ -242,10 +256,47 @@ fn parse_io_platform_uuid(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        host_identity_from_source, parse_io_platform_uuid, Config, ServerKind, UserConfig,
+        host_identity_from_source, parse_io_platform_uuid, state_dir_from, Config, ServerKind,
+        UserConfig,
     };
+    use std::ffi::OsString;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::PathBuf;
+
+    #[test]
+    fn state_dir_defaults_to_dot_simdeck_in_home() {
+        assert_eq!(
+            state_dir_from(None, Some(PathBuf::from("/Users/me"))),
+            PathBuf::from("/Users/me/.simdeck")
+        );
+    }
+
+    #[test]
+    fn state_dir_follows_simdeck_home() {
+        assert_eq!(
+            state_dir_from(
+                Some(OsString::from("/apps/host/simdeck")),
+                Some(PathBuf::from("/Users/me"))
+            ),
+            PathBuf::from("/apps/host/simdeck")
+        );
+    }
+
+    #[test]
+    fn state_dir_ignores_empty_simdeck_home() {
+        assert_eq!(
+            state_dir_from(Some(OsString::new()), Some(PathBuf::from("/Users/me"))),
+            PathBuf::from("/Users/me/.simdeck")
+        );
+    }
+
+    #[test]
+    fn state_dir_falls_back_to_temp_without_home() {
+        assert_eq!(
+            state_dir_from(None, None),
+            std::env::temp_dir().join("simdeck")
+        );
+    }
 
     fn config(bind_ip: IpAddr, advertise_host: Option<String>) -> Config {
         Config::new(
